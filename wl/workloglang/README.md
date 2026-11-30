@@ -24,6 +24,12 @@ Set `workloglang.wlPath` to the full path of `wl.exe`.
 | `TempoToken` | Commit | A Tempo API token: https://rollick.atlassian.net/plugins/servlet/ac/io.tempo.jira/tempo-app#!/configuration/api-integration |
 | `JiraAccountId` | Commit | The id at the end of your Atlassian profile page URL. |
 
+## Issue titles
+
+Each line's Jira issue title is shown in grey after the line, and in the hover. It is display-only and never saved to the file, because `wl.exe -i` already adds the issue summary to the Tempo description, so keep the line's own comment short (for example `[AIM-1234] code review`).
+
+Titles are fetched with `JiraUsername` and `JiraAccessToken` and cached across sessions. Run *Worklog: Refresh Issue Titles* to reload them. Turn them off with `workloglang.showIssueTitles`; `workloglang.jiraBaseUrl` sets the Jira site.
+
 
 
 ## Generating visx files
