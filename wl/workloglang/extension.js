@@ -3,6 +3,7 @@
 const { match } = require('assert');
 const vscode = require('vscode');
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const childProcess = require('child_process');
@@ -100,20 +101,17 @@ function activate(context) {
 	
 	var hoverProvider = vscode.languages.registerHoverProvider('worklog', {
 		provideHover(document, position, token) {
-			var line = document.lineAt(position).text;
-			var matches = /\[(\w+\-\d+)\]/g.exec(line);
-			if(matches.length > 1) {
-				return {
-					contents: [ 'https://rollick.atlassian.net/browse/' + matches[1] ]
-				}
-			}
-			else {
-				return {
-					contents: []
-				}
-			}
+			var matches = issueKeyRegex().exec(document.lineAt(position).text);
+			if (!matches) return null;
+			var key = matches[1].toUpperCase();
+			var title = issueTitles.get(key);
+			return {
+				contents: [ (title ? `**${key}**: ${title}\n\n` : '') + jiraBaseUrl() + '/browse/' + key ]
+			};
 		}
 	});
+
+	initIssueTitles(context);
 	
 
 	var codeLensProvider = vscode.languages.registerCodeLensProvider('worklog', {
@@ -212,6 +210,151 @@ async function runWl(uri, commit) {
 			vscode.window.showErrorMessage(`wl ${commit ? 'commit' : 'preview'} failed. See the Worklog output for details.`, 'Show Output')
 				.then(choice => { if (choice) output.show(); });
 		}
+	});
+}
+
+// Issue titles are shown as display-only text after each line (never saved to the file),
+// because wl.exe -i already adds the issue summary to the Tempo description.
+const titleCacheKey = 'workloglang.issueTitles';
+/** @type {Map<string, string>} */
+var issueTitles = new Map();
+/** @type {Set<string>} keys fetched (or attempted) this session */
+var fetchedKeys = new Set();
+/** @type {vscode.TextEditorDecorationType} */
+var titleDecoration;
+/** @type {vscode.ExtensionContext} */
+var extensionContext;
+var refreshTimer;
+
+function issueKeyRegex() {
+	return /\[([A-Za-z][A-Za-z0-9]+-\d+)\]/;
+}
+
+function jiraBaseUrl() {
+	return (vscode.workspace.getConfiguration('workloglang').get('jiraBaseUrl') || 'https://rollick.atlassian.net').replace(/\/+$/, '');
+}
+
+function showTitles() {
+	return vscode.workspace.getConfiguration('workloglang').get('showIssueTitles') !== false;
+}
+
+/** @param {vscode.ExtensionContext} context */
+function initIssueTitles(context) {
+	extensionContext = context;
+	var saved = context.globalState.get(titleCacheKey) || {};
+	Object.keys(saved).forEach(key => issueTitles.set(key, saved[key]));
+
+	titleDecoration = vscode.window.createTextEditorDecorationType({
+		after: { color: new vscode.ThemeColor('editorCodeLens.foreground'), fontStyle: 'italic', margin: '0 0 0 2em' }
+	});
+
+	var scheduleAll = () => scheduleRefresh();
+	context.subscriptions.push(
+		titleDecoration,
+		vscode.window.onDidChangeVisibleTextEditors(scheduleAll),
+		vscode.workspace.onDidChangeTextDocument(e => {
+			if (e.document.languageId === 'worklog') scheduleRefresh();
+		}),
+		vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('workloglang')) scheduleAll();
+		}),
+		vscode.commands.registerCommand('workloglang.refreshIssueTitles', () => {
+			fetchedKeys.clear();
+			refreshAll();
+		})
+	);
+	refreshAll();
+}
+
+function scheduleRefresh() {
+	clearTimeout(refreshTimer);
+	refreshTimer = setTimeout(refreshAll, 300);
+}
+
+function worklogEditors() {
+	return vscode.window.visibleTextEditors.filter(editor => editor.document.languageId === 'worklog');
+}
+
+function refreshAll() {
+	var editors = worklogEditors();
+	editors.forEach(decorate);
+	if (!showTitles()) return;
+
+	var missing = new Set();
+	editors.forEach(editor => {
+		for (var i = 0; i < editor.document.lineCount; i++) {
+			var m = issueKeyRegex().exec(editor.document.lineAt(i).text);
+			if (m && !fetchedKeys.has(m[1].toUpperCase())) missing.add(m[1].toUpperCase());
+		}
+	});
+	if (missing.size) fetchTitles([...missing]);
+}
+
+/** @param {vscode.TextEditor} editor */
+function decorate(editor) {
+	if (!showTitles()) {
+		editor.setDecorations(titleDecoration, []);
+		return;
+	}
+	var decorations = [];
+	for (var i = 0; i < editor.document.lineCount; i++) {
+		var line = editor.document.lineAt(i);
+		var m = issueKeyRegex().exec(line.text);
+		var title = m && issueTitles.get(m[1].toUpperCase());
+		if (title) {
+			decorations.push({ range: new vscode.Range(i, line.text.length, i, line.text.length), renderOptions: { after: { contentText: title } } });
+		}
+	}
+	editor.setDecorations(titleDecoration, decorations);
+}
+
+/** @param {string[]} keys */
+async function fetchTitles(keys) {
+	var user = (process.env.JiraUsername || '').trim();
+	var token = (process.env.JiraAccessToken || '').trim();
+	if (!user || !token) return;
+	keys.forEach(key => fetchedKeys.add(key));
+
+	var auth = 'Basic ' + Buffer.from(`${user}:${token}`).toString('base64');
+	var changed = false;
+	await Promise.all(keys.map(async key => {
+		try {
+			var issue = await getJson(`${jiraBaseUrl()}/rest/api/3/issue/${encodeURIComponent(key)}?fields=summary`, auth);
+			var summary = issue && issue.fields && issue.fields.summary && issue.fields.summary.trim();
+			if (summary && issueTitles.get(key) !== summary) {
+				issueTitles.set(key, summary);
+				changed = true;
+			}
+		} catch (err) {
+			getOutputChannel().appendLine(`Could not load the title for ${key}: ${err.message}`);
+		}
+	}));
+
+	if (changed) {
+		extensionContext.globalState.update(titleCacheKey, Object.fromEntries(issueTitles));
+		worklogEditors().forEach(decorate);
+	}
+}
+
+/**
+ * @param {string} url
+ * @param {string} auth
+ * @returns {Promise<any>}
+ */
+function getJson(url, auth) {
+	return new Promise((resolve, reject) => {
+		var req = https.get(url, { headers: { Authorization: auth, Accept: 'application/json' }, timeout: 15000 }, res => {
+			var body = '';
+			res.setEncoding('utf8');
+			res.on('data', chunk => body += chunk);
+			res.on('end', () => {
+				if (res.statusCode === 404) return resolve(null);
+				if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`HTTP ${res.statusCode}`));
+				try { resolve(JSON.parse(body)); } catch (err) { reject(err); }
+			});
+		});
+		req.on('timeout', () => req.destroy(new Error('timed out')));
+		req.on('error', reject);
 	});
 }
 
